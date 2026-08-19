@@ -174,14 +174,18 @@ def nwa_average(zhvi):
     if not date_cols:
         return None, None, None
     latest_col = date_cols[-1]
-    year_ago_candidates = [c for c in date_cols if c <= str(pd.Timestamp(latest_col) - pd.DateOffset(years=1).date())]
+    latest_ts = pd.to_datetime(latest_col)
+    year_ago_ts = latest_ts - pd.DateOffset(years=1)
+    year_ago_candidates = [
+        c for c in date_cols if pd.to_datetime(c) <= year_ago_ts
+    ]
     latest = pd.to_numeric(metro[latest_col], errors="coerce").median()
     yoy = None
     if year_ago_candidates:
         prev = pd.to_numeric(metro[year_ago_candidates[-1]], errors="coerce").median()
         if pd.notna(prev) and prev:
             yoy = (latest - prev) / prev * 100
-    return latest, yoy, pd.to_datetime(latest_col)
+    return latest, yoy, latest_ts
 
 
 st.title("NWA Housing Pulse")
