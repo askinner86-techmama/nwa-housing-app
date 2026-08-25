@@ -69,8 +69,117 @@ def days(value):
     return f"{value:.0f} days"
 
 
+def style_line_chart(fig, y_label, money_format=False, days_format=False):
+    """Make hover show the exact date and value clearly."""
+    if money_format:
+        hover = "%{x|%b %d, %Y}<br>%{fullData.name}: $%{y:,.0f}<extra></extra>"
+        yaxis_tick = "$,.0f"
+    elif days_format:
+        hover = "%{x|%b %d, %Y}<br>%{fullData.name}: %{y:.0f} days<extra></extra>"
+        yaxis_tick = ".0f"
+    else:
+        hover = "%{x|%b %d, %Y}<br>%{fullData.name}: %{y:,.0f}<extra></extra>"
+        yaxis_tick = ",.0f"
+
+    fig.update_traces(mode="lines+markers", hovertemplate=hover)
+    fig.update_layout(
+        yaxis_title=y_label,
+        xaxis_title="",
+        legend_title="",
+        hovermode="x unified",
+        yaxis_tickformat=yaxis_tick,
+    )
+    return fig
+
+
 def latest_date_cols(df):
     return [c for c in df.columns if str(c)[:4].isdigit()]
+
+
+def pick_col(df, *names):
+    lower = {str(c).strip().lower(): c for c in df.columns}
+    for name in names:
+        if name.lower() in lower:
+            return lower[name.lower()]
+    return None
+
+
+def read_mls_upload(uploaded):
+    raw = uploaded.getvalue()
+    text = raw.decode("utf-8-sig", errors="replace")
+    sample = text[:4000]
+    tab_count = sample.count("\t")
+    comma_count = sample.count(",")
+    delimiter = "\t" if tab_count >= comma_count else ","
+    last_error = None
+    for sep in (delimiter, "\t", ",", "|"):
+        try:
+            df = pd.read_csv(
+                io.StringIO(text),
+                sep=sep,
+                engine="python",
+                on_bad_lines="skip",
+                dtype=str,
+            )
+            if df.shape[1] >= 8:
+                df.columns = [str(c).strip() for c in df.columns]
+                return df
+        except Exception as exc:
+            last_error = exc
+    raise last_error or ValueError("Could not parse the MLS file")
+
+
+def mls_snapshot(df):
+    city_col = pick_col(df, "Town", "City")
+    zip_col = pick_col(df, "Zip Code", "ZipCode", "PostalCode")
+    status_col = pick_col(df, "Status")
+    price_col = pick_col(df, "Current Price", "List Price")
+    sold_col = pick_col(df, "Sold Price")
+    dom_col = pick_col(df, "DOM", "Days on Market", "CDOM")
+    type_col = pick_col(df, "Property Type", "Sub Type")
+
+    work = df.copy()
+    for col in [price_col, sold_col, dom_col]:
+        if col:
+            work[col] = pd.to_numeric(
+                work[col].astype(str).str.replace(r"[^0-9.\-]", "", regex=True),
+                errors="coerce",
+            )
+
+    stats = {
+        "rows": len(work),
+        "active": None,
+        "median_list": None,
+        "median_sold": None,
+        "median_dom": None,
+        "avg_dom": None,
+    }
+    if status_col:
+        status = work[status_col].fillna("").str.lower()
+        stats["active"] = int(status.str.contains("active").sum())
+    if price_col:
+        stats["median_list"] = work[price_col].median()
+    if sold_col:
+        stats["median_sold"] = work[sold_col].median()
+    if dom_col:
+        stats["median_dom"] = work[dom_col].median()
+        stats["avg_dom"] = work[dom_col].mean()
+
+    preview_cols = [c for c in [pick_col(df, "MLS Number"), city_col, zip_col, status_col, price_col, sold_col, dom_col, type_col] if c]
+    preview = work[preview_cols].head(25) if preview_cols else work.head(25)
+
+    city_table = None
+    if city_col and price_col:
+        grouped = work.groupby(city_col, dropna=True)
+        aggs = {
+            "Listings": (city_col, "size"),
+            "Median_price": (price_col, "median"),
+        }
+        if dom_col:
+            aggs["Median_DOM"] = (dom_col, "median")
+            aggs["Avg_DOM"] = (dom_col, "mean")
+        city_table = grouped.agg(**aggs).reset_index().sort_values("Listings", ascending=False)
+    return stats, preview, city_table
 
 
 @st.cache_data(ttl=60 * 60 * 24, show_spinner=False)
@@ -240,13 +349,16 @@ nwa_value, nwa_yoy, nwa_date = nwa_average(zhvi)
 
 if selected == "NWA":
     st.markdown("### Northwest Arkansas")
+    rows = [city_snapshot(city, zhvi, inventory, dom, sale) for city in QUICK_CITIES]
+    nwa_dom_vals = [r["dom"] for r in rows if r["dom"] is not None and pd.notna(r["dom"])]
+    nwa_avg_dom = float(pd.Series(nwa_dom_vals).mean()) if nwa_dom_vals else None
+
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Typical NWA home value", money(nwa_value), pct(nwa_yoy))
-    m2.metric("Cities in view", f"{len(nwa_default_cities)}")
+    m2.metric("Avg days on market", days(nwa_avg_dom))
     m3.metric("Data as of", nwa_date.strftime("%b %Y") if nwa_date is not None else "—")
-    m4.metric("Source", "Zillow ZHVI")
+    m4.metric("Cities in view", f"{len(nwa_default_cities)}")
 
-    rows = [city_snapshot(city, zhvi, inventory, dom, sale) for city in QUICK_CITIES]
     table = pd.DataFrame(
         [
             {
@@ -255,7 +367,7 @@ if selected == "NWA":
                 "YoY value": r["value_yoy"],
                 "Median sale price": r["sale_price"],
                 "Inventory": r["inventory"],
-                "Days to pending": r["dom"],
+                "Days on market": r["dom"],
             }
             for r in rows
         ]
@@ -267,7 +379,7 @@ if selected == "NWA":
                 "YoY value": lambda x: pct(x),
                 "Median sale price": lambda x: money(x),
                 "Inventory": lambda x: "—" if pd.isna(x) else f"{x:,.0f}",
-                "Days to pending": lambda x: days(x),
+                "Days on market": lambda x: days(x),
             }
         ),
         use_container_width=True,
@@ -288,10 +400,27 @@ if selected == "NWA":
             x="date",
             y="home_value",
             color="city",
-            title="Typical home values — last available history",
+            title="Typical home values — hover any point for exact date & value",
         )
-        fig.update_layout(yaxis_title="Home value", xaxis_title="", legend_title="")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(style_line_chart(fig, "Home value", money_format=True), use_container_width=True)
+
+    dom_histories = []
+    for r in rows:
+        hist = r["dom_history"].copy()
+        if hist.empty:
+            continue
+        hist["city"] = r["city"]
+        dom_histories.append(hist)
+    if dom_histories:
+        chart = pd.concat(dom_histories)
+        fig = px.line(
+            chart,
+            x="date",
+            y="dom",
+            color="city",
+            title="Days on market — hover any point for exact date & DOM",
+        )
+        st.plotly_chart(style_line_chart(fig, "Days on market", days_format=True), use_container_width=True)
 else:
     snap = city_snapshot(selected, zhvi, inventory, dom, sale)
     st.markdown(f"### {selected}, Arkansas")
@@ -299,41 +428,58 @@ else:
     m1.metric("Typical home value", money(snap["home_value"]), pct(snap["value_yoy"]))
     m2.metric("Median sale price", money(snap["sale_price"]), pct(snap["sale_yoy"]))
     m3.metric("Active inventory", "—" if pd.isna(snap["inventory"]) else f"{snap['inventory']:,.0f}", pct(snap["inventory_yoy"]))
-    m4.metric("Days to pending", days(snap["dom"]), pct(snap["dom_yoy"]))
+    m4.metric("Days on market", days(snap["dom"]), pct(snap["dom_yoy"]))
 
     c1, c2 = st.columns(2)
     with c1:
         if not snap["value_history"].empty:
             fig = px.line(snap["value_history"], x="date", y="home_value", title="Typical home value")
-            fig.update_layout(yaxis_title="", xaxis_title="")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(style_line_chart(fig, "Home value", money_format=True), use_container_width=True)
         if not snap["sale_history"].empty:
             fig = px.line(snap["sale_history"], x="date", y="sale_price", title="Median sale price")
-            fig.update_layout(yaxis_title="", xaxis_title="")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(style_line_chart(fig, "Sale price", money_format=True), use_container_width=True)
     with c2:
         if not snap["inventory_history"].empty:
             fig = px.line(snap["inventory_history"], x="date", y="inventory", title="For-sale inventory")
-            fig.update_layout(yaxis_title="", xaxis_title="")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(style_line_chart(fig, "Listings"), use_container_width=True)
         if not snap["dom_history"].empty:
-            fig = px.line(snap["dom_history"], x="date", y="dom", title="Days to pending")
-            fig.update_layout(yaxis_title="", xaxis_title="")
-            st.plotly_chart(fig, use_container_width=True)
+            fig = px.line(snap["dom_history"], x="date", y="dom", title="Days on market")
+            st.plotly_chart(style_line_chart(fig, "Days on market", days_format=True), use_container_width=True)
         if snap["inventory_history"].empty and snap["dom_history"].empty:
             st.info(
-                "Zillow did not publish inventory or days-to-pending for this city in the current files. "
-                "Home values still update automatically. A NABOR CSV can fill this gap later."
+                "Zillow did not publish inventory or days-on-market for this city in the current files. "
+                "Home values still update automatically. Upload a Matrix/NABOR CSV for local DOM."
             )
 
 if uploaded is not None:
     try:
-        mls = pd.read_csv(uploaded)
-        st.subheader("NABOR file preview")
-        st.dataframe(mls.head(25), use_container_width=True)
-        st.caption(f"{len(mls):,} rows loaded. Next version can map your columns to DOM and inventory.")
+        mls = read_mls_upload(uploaded)
+        stats, preview, city_table = mls_snapshot(mls)
+        st.subheader("Your MLS file")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Rows loaded", f"{stats['rows']:,}")
+        m2.metric("Active listings", "—" if stats["active"] is None else f"{stats['active']:,}")
+        m3.metric("Median list/current price", money(stats["median_list"]))
+        m4.metric("Median DOM", days(stats["median_dom"]))
+        m5.metric("Average DOM", days(stats["avg_dom"]))
+        if city_table is not None and not city_table.empty:
+            formatters = {"Median_price": lambda x: money(x)}
+            if "Median_DOM" in city_table.columns:
+                formatters["Median_DOM"] = lambda x: days(x)
+            if "Avg_DOM" in city_table.columns:
+                formatters["Avg_DOM"] = lambda x: days(x)
+            st.dataframe(
+                city_table.style.format(formatters),
+                use_container_width=True,
+                hide_index=True,
+            )
+        st.dataframe(preview, use_container_width=True)
+        st.caption(
+            "Arkansas ONE / NABOR Matrix export accepted (tab or comma). "
+            "Average DOM is the mean of DOM on the listings in this file."
+        )
     except Exception as exc:
-        st.warning(f"Could not read that CSV yet: {exc}")
+        st.warning(f"Could not read that file yet: {exc}")
 
 st.divider()
 st.markdown(
